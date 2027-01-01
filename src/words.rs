@@ -1,4 +1,86 @@
-//! Trận đấu và chữ hiện ra, giờ Việt Nam. Không đụng tới Windows, nên thử được bằng `cargo test`.
+//! Trận đấu và mọi chữ hiện ra, bằng tiếng Việt hoặc tiếng Anh, luôn theo giờ Việt Nam.
+//! Không đụng tới Windows, nên thử được bằng `cargo test`.
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Lang { #[default] Vi, En }
+
+/// Chữ cố định: dòng báo trên thanh và các mục của menu.
+pub struct Words {
+    pub fetching: &'static str,
+    pub nothing: &'static str,
+    pub soon: &'static str,
+    pub show: &'static str,
+    pub startup: &'static str,
+    pub corner: &'static str,
+    pub preview: &'static str,
+    pub quit: &'static str,
+}
+
+const VI: Words = Words {
+    fetching: "Đang lấy lịch MU",
+    nothing: "MU chưa có lịch trận tới",
+    soon: "sắp lăn bóng",
+    show: "Hiện thanh",
+    startup: "Mở cùng Windows",
+    corner: "Đưa về góc phải trên",
+    preview: "Xem thử lúc vào trận",
+    quit: "Tắt MU Match",
+};
+const EN: Words = Words {
+    fetching: "Getting MU fixtures",
+    nothing: "No MU fixtures yet",
+    soon: "about to kick off",
+    show: "Show the pill",
+    startup: "Start with Windows",
+    corner: "Move to the top right",
+    preview: "Preview a match",
+    quit: "Quit MU Match",
+};
+
+impl Lang {
+    pub fn words(self) -> &'static Words { match self { Lang::Vi => &VI, Lang::En => &EN } }
+
+    fn date(self, day: i64, month: i64) -> String {
+        let names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+        match self { Lang::Vi => format!("{day}/{month}"), Lang::En => format!("{day} {}", names[month as usize - 1]) }
+    }
+
+    /// Dòng cuối của bảng: giờ nào, lịch lấy từ đâu, lúc nào.
+    pub fn source(self, fetched: i64) -> String {
+        let (_, month, day, _, hour, minute) = vietnam(fetched);
+        let date = self.date(day, month);
+        match self {
+            Lang::Vi => format!("Giờ Việt Nam, lịch lấy từ ESPN lúc {hour:02}:{minute:02} ngày {date}"),
+            Lang::En => format!("Vietnam time, fixtures from ESPN at {hour:02}:{minute:02} on {date}"),
+        }
+    }
+}
+
+/// Dòng dưới tỉ số.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Status { Clock(String), HalfTime, FullTime, ExtraTime, Penalties(u32, u32), Stopped, Lost }
+
+impl Status {
+    pub fn text(&self, lang: Lang) -> String {
+        let (vi, en) = match self {
+            Status::Clock(c) => return c.clone(),
+            Status::Penalties(a, b) => return format!("{} {a} – {b}", if lang == Lang::Vi { "luân lưu" } else { "penalties" }),
+            Status::HalfTime => ("nghỉ giữa hiệp", "half-time"),
+            Status::FullTime => ("hết giờ", "full time"),
+            Status::ExtraTime => ("hết hiệp phụ", "after extra time"),
+            Status::Stopped => ("dừng trận", "match stopped"),
+            Status::Lost => ("mất kết nối", "no connection"),
+        };
+        if lang == Lang::Vi { vi } else { en }.into()
+    }
+
+    /// Đọc lại từ tệp. Tệp luôn ghi chữ tiếng Việt, như bản 1.1, nên đổi ngôn ngữ hay cập nhật giữa trận vẫn đọc được.
+    pub fn from_vi(text: &str) -> Status {
+        use Status::*;
+        if let Some((a, b)) = text.strip_prefix("luân lưu ").and_then(|t| t.split_once(" – ")) && let (Ok(a), Ok(b)) = (a.parse(), b.parse()) { return Penalties(a, b); }
+        [HalfTime, FullTime, ExtraTime, Stopped].into_iter().find(|s| s.text(Lang::Vi) == text).unwrap_or_else(|| Clock(text.into()))
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Match {
@@ -30,10 +112,10 @@ impl Match {
     /// Số logo giải ở ESPN, và phần biểu tượng trong logo đó (trái, trên, rộng, cao; cả logo là 1).
     pub fn league_logo(&self) -> Option<(&'static str, [f32; 4])> {
         let all = [0.0, 0.0, 1.0, 1.0];
-        Some(match self.league_vi() {
-            "Ngoại hạng Anh" => ("23", [0.24, 0.0, 0.52, 0.66]),
-            "Cúp FA" => ("40", all),
-            "Cúp Liên đoàn" => ("41", all),
+        Some(match self.league(Lang::En) {
+            "Premier League" => ("23", [0.24, 0.0, 0.52, 0.66]),
+            "FA Cup" => ("40", all),
+            "League Cup" => ("41", all),
             "Champions League" => ("2", [0.22, 0.02, 0.56, 0.56]),
             "Europa League" => ("2310", all),
             "Conference League" | "Europa Conference League" => ("20296", all),
@@ -41,37 +123,46 @@ impl Match {
         })
     }
 
-    pub fn league_vi(&self) -> &str {
+    pub fn league(&self, lang: Lang) -> &str {
         let s = self.league.as_str();
-        match s {
-            _ if s.ends_with("Premier League") => "Ngoại hạng Anh",
-            _ if s.ends_with("FA Cup") => "Cúp FA",
-            _ if s.ends_with("League Cup") || s.ends_with("Carabao Cup") => "Cúp Liên đoàn",
-            _ if s.contains("Friendly") => "Giao hữu",
-            _ => s.strip_prefix("UEFA ").unwrap_or(s),
-        }
+        let (vi, en) = match s {
+            _ if s.ends_with("Premier League") => ("Ngoại hạng Anh", "Premier League"),
+            _ if s.ends_with("FA Cup") => ("Cúp FA", "FA Cup"),
+            _ if s.ends_with("League Cup") || s.ends_with("Carabao Cup") => ("Cúp Liên đoàn", "League Cup"),
+            _ if s.contains("Friendly") => ("Giao hữu", "Friendly"),
+            _ => return s.strip_prefix("UEFA ").unwrap_or(s),
+        };
+        if lang == Lang::Vi { vi } else { en }
     }
 
-    pub fn when(&self) -> String {
+    pub fn when(&self, lang: Lang) -> String {
         let (_, month, day, weekday, hour, minute) = vietnam(self.at);
-        let name = ["CN", "T2", "T3", "T4", "T5", "T6", "T7"][weekday];
-        if self.time_known { format!("{name} {day}/{month}, {hour:02}:{minute:02}") } else { format!("{name} {day}/{month}, chưa chốt giờ") }
+        let (names, unknown) = match lang {
+            Lang::Vi => (["CN", "T2", "T3", "T4", "T5", "T6", "T7"], "chưa chốt giờ"),
+            Lang::En => (["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"], "time TBC"),
+        };
+        let time = if self.time_known { format!("{hour:02}:{minute:02}") } else { unknown.into() };
+        format!("{} {}, {time}", names[weekday], lang.date(day, month))
     }
 
-    pub fn left(&self, now: i64) -> String {
+    pub fn left(&self, now: i64, lang: Lang) -> String {
+        let vi = lang == Lang::Vi;
         if now >= self.at {
-            return if self.time_known { "đang đá" } else { "hôm nay" }.into();
+            return match (self.time_known, vi) { (true, true) => "đang đá", (true, false) => "under way", (false, true) => "hôm nay", (false, false) => "today" }.into();
         }
         // Làm tròn lên từng phút, để "còn 1 phút" chỉ hết đúng lúc bóng lăn.
         let minutes = (self.at - now + 59) / 60;
         let (d, h, m) = (minutes / 1440, minutes % 1440 / 60, minutes % 60);
-        match (d, h, m) {
-            (0, 0, m) => format!("còn {m} phút"),
-            (0, h, 0) => format!("còn {h} giờ"),
-            (0, h, m) => format!("còn {h} giờ {m} phút"),
-            (d, 0, _) => format!("còn {d} ngày"),
-            (d, h, _) => format!("còn {d} ngày {h} giờ"),
-        }
+        let count = |n: i64, vi_name: &str, en_name: &str| if vi { format!(" {n} {vi_name}") } else { format!(" {n} {en_name}{}", if n == 1 { "" } else { "s" }) };
+        let (days, hours, mins) = (|n| count(n, "ngày", "day"), |n| count(n, "giờ", "hour"), |n| count(n, "phút", "minute"));
+        let rest = match (d, h, m) {
+            (0, 0, m) => mins(m),
+            (0, h, 0) => hours(h),
+            (0, h, m) => hours(h) + &mins(m),
+            (d, 0, _) => days(d),
+            (d, h, _) => days(d) + &hours(h),
+        };
+        format!("{}{rest}", if vi { "còn" } else { "in" })
     }
 
     pub fn to_line(&self) -> String {
@@ -148,11 +239,20 @@ mod tests {
 
     #[test]
     fn vietnam_time() {
-        assert_eq!(at("2027-01-02T12:30Z").when(), "T7 2/1, 19:30");
-        assert_eq!(at("2027-01-07T20:00Z").when(), "T6 8/1, 03:00");
-        assert_eq!(at("2028-02-28T17:00Z").when(), "T3 29/2, 00:00");
-        assert_eq!(at("2026-12-31T17:00Z").when(), "T6 1/1, 00:00");
-        assert_eq!(Match { time_known: false, ..at("2027-01-02T12:30Z") }.when(), "T7 2/1, chưa chốt giờ");
+        for (time, vi, en) in [
+            ("2027-01-02T12:30Z", "T7 2/1, 19:30", "Sat 2 Jan, 19:30"),
+            ("2027-01-07T20:00Z", "T6 8/1, 03:00", "Fri 8 Jan, 03:00"),
+            ("2028-02-28T17:00Z", "T3 29/2, 00:00", "Tue 29 Feb, 00:00"),
+            ("2026-12-31T16:59Z", "T5 31/12, 23:59", "Thu 31 Dec, 23:59"),
+            ("2027-05-23T15:00Z", "CN 23/5, 22:00", "Sun 23 May, 22:00"),
+        ] {
+            assert_eq!((at(time).when(Lang::Vi).as_str(), at(time).when(Lang::En).as_str()), (vi, en));
+        }
+        let m = Match { time_known: false, ..at("2027-01-02T12:30Z") };
+        assert_eq!((m.when(Lang::Vi), m.when(Lang::En)), ("T7 2/1, chưa chốt giờ".into(), "Sat 2 Jan, time TBC".into()));
+        assert_eq!((m.left(m.at, Lang::Vi), m.left(m.at, Lang::En)), ("hôm nay".into(), "today".into()));
+        assert_eq!(Lang::Vi.source(m.at), "Giờ Việt Nam, lịch lấy từ ESPN lúc 19:30 ngày 2/1");
+        assert_eq!(Lang::En.source(m.at), "Vietnam time, fixtures from ESPN at 19:30 on 2 Jan");
         assert_eq!(unix("1970-01-01T00:00Z"), Some(0));
         assert_eq!(unix("x"), None);
     }
@@ -160,16 +260,46 @@ mod tests {
     #[test]
     fn countdown() {
         let m = at("2027-01-02T12:30Z");
-        let left = |seconds: i64| m.left(m.at - seconds);
-        assert_eq!(left(5 * 86400 + 3 * 3600), "còn 5 ngày 3 giờ");
-        assert_eq!(left(2 * 86400), "còn 2 ngày");
-        assert_eq!(left(86400), "còn 1 ngày");
-        assert_eq!(left(86400 - 60), "còn 23 giờ 59 phút");
-        assert_eq!(left(7200), "còn 2 giờ");
-        assert_eq!(left(45 * 60), "còn 45 phút");
-        assert_eq!(left(5), "còn 1 phút");
-        assert_eq!(left(0), "đang đá");
+        for (seconds, vi, en) in [
+            (5 * 86400 + 3 * 3600, "còn 5 ngày 3 giờ", "in 5 days 3 hours"),
+            (86400 + 3600, "còn 1 ngày 1 giờ", "in 1 day 1 hour"),
+            (2 * 86400, "còn 2 ngày", "in 2 days"),
+            (86400, "còn 1 ngày", "in 1 day"),
+            (86400 - 60, "còn 23 giờ 59 phút", "in 23 hours 59 minutes"),
+            (7200, "còn 2 giờ", "in 2 hours"),
+            (3660, "còn 1 giờ 1 phút", "in 1 hour 1 minute"),
+            (45 * 60, "còn 45 phút", "in 45 minutes"),
+            (5, "còn 1 phút", "in 1 minute"),
+            (0, "đang đá", "under way"),
+        ] {
+            assert_eq!((m.left(m.at - seconds, Lang::Vi).as_str(), m.left(m.at - seconds, Lang::En).as_str()), (vi, en));
+        }
         assert!(!m.over(m.at + 129 * 60) && m.over(m.at + 130 * 60));
+    }
+
+    #[test]
+    fn status_in_both_languages_and_back_from_the_file() {
+        use Status::*;
+        for (status, vi, en) in [
+            (Clock("45+2'".into()), "45+2'", "45+2'"),
+            (HalfTime, "nghỉ giữa hiệp", "half-time"),
+            (FullTime, "hết giờ", "full time"),
+            (ExtraTime, "hết hiệp phụ", "after extra time"),
+            (Penalties(4, 3), "luân lưu 4 – 3", "penalties 4 – 3"),
+            (Stopped, "dừng trận", "match stopped"),
+        ] {
+            assert_eq!((status.text(Lang::Vi).as_str(), status.text(Lang::En).as_str()), (vi, en));
+            assert_eq!(Status::from_vi(vi), status);
+        }
+        assert_eq!((Lost.text(Lang::Vi), Lost.text(Lang::En)), ("mất kết nối".into(), "no connection".into()));
+    }
+
+    #[test]
+    fn english_has_no_vietnamese_left() {
+        let w = Lang::En.words();
+        let mut all: Vec<String> = [w.fetching, w.nothing, w.soon, w.show, w.startup, w.corner, w.preview, w.quit].map(String::from).into();
+        for league in ["English Premier League", "English FA Cup", "English Carabao Cup", "Club Friendly", "UEFA Europa League"] { all.push(Match { league: league.into(), ..at("2027-01-02T12:30Z") }.league(Lang::En).into()); }
+        assert!(all.iter().all(|t| !t.is_empty() && t.is_ascii()), "{all:?}");
     }
 
     #[test]
@@ -186,10 +316,19 @@ mod tests {
     #[test]
     fn leagues_and_lines() {
         let m = at("2027-01-02T12:30Z");
-        assert_eq!(m.league_vi(), "Ngoại hạng Anh");
+        for (league, vi, en) in [
+            ("English Premier League", "Ngoại hạng Anh", "Premier League"),
+            ("English FA Cup", "Cúp FA", "FA Cup"),
+            ("English Carabao Cup", "Cúp Liên đoàn", "League Cup"),
+            ("Club Friendly", "Giao hữu", "Friendly"),
+            ("UEFA Champions League", "Champions League", "Champions League"),
+        ] {
+            let m = Match { league: league.into(), ..m.clone() };
+            assert_eq!((m.league(Lang::Vi), m.league(Lang::En)), (vi, en));
+        }
+        assert_eq!(m.league_logo().unwrap().0, "23");
         assert_eq!(m.title(), "Brighton - MU");
         assert_eq!(Match { home: true, ..m.clone() }.title(), "MU - Brighton");
-        assert_eq!(Match { league: "UEFA Champions League".into(), ..m.clone() }.league_vi(), "Champions League");
         assert_eq!(Match::from_line(&m.to_line()), Some(m));
         assert_eq!(Match::from_line("hỏng"), None);
     }

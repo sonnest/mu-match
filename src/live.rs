@@ -1,5 +1,5 @@
 //! Trận đang đá và vừa đá xong: lúc nào theo dõi, lúc nào hiện tỉ số. Không đụng tới Windows.
-use crate::words::Match;
+use crate::words::{Lang, Match, Status};
 
 const LONGEST: i64 = 4 * 3600; // kể cả hiệp phụ, luân lưu và đá muộn
 const KEEP: i64 = 30 * 60; // giữ kết quả sau khi hết trận
@@ -9,7 +9,7 @@ const LOST: i64 = 5 * 60; // quá lâu không hỏi được tỉ số
 pub struct Live {
     pub m: Match,
     pub score: [u32; 2], // đội nhà trước
-    pub status: String,
+    pub status: Status,
     pub seen: i64,
     pub ended: i64, // 0 là còn đá
 }
@@ -19,19 +19,19 @@ impl Live {
         if self.ended == 0 { now < self.m.at + LONGEST } else { now < self.ended + KEEP }
     }
 
-    pub fn status(&self, now: i64) -> &str {
-        if self.ended == 0 && now - self.seen > LOST { "mất kết nối" } else { &self.status }
+    pub fn status(&self, now: i64) -> &Status {
+        if self.ended == 0 && now - self.seen > LOST { &Status::Lost } else { &self.status }
     }
 
     pub fn to_text(&self) -> String {
-        format!("{}\n{} {}\n{}\n{} {}", self.m.to_line(), self.score[0], self.score[1], self.status, self.seen, self.ended)
+        format!("{}\n{} {}\n{}\n{} {}", self.m.to_line(), self.score[0], self.score[1], self.status.text(Lang::Vi), self.seen, self.ended)
     }
 
     pub fn from_text(text: &str) -> Option<Live> {
         let mut l = text.lines();
         let m = Match::from_line(l.next()?)?;
         let (a, b) = l.next()?.split_once(' ')?;
-        let status = l.next()?.to_string();
+        let status = Status::from_vi(l.next()?);
         let (seen, ended) = l.next()?.split_once(' ')?;
         Some(Live { m, score: [a.parse().ok()?, b.parse().ok()?], status, seen: seen.parse().ok()?, ended: ended.parse().ok()? })
     }
@@ -50,15 +50,15 @@ pub fn next<'a>(matches: &'a [Match], live: Option<&Live>, now: i64) -> Option<&
     matches.iter().find(|m| !m.over(now) && !live.is_some_and(|l| l.ended > 0 && l.m.same(m)))
 }
 
-/// Chữ dưới tỉ số, từ tên trạng thái và đồng hồ của ESPN.
-pub fn status(name: &str, clock: &str, pens: Option<[u32; 2]>) -> String {
+/// Dòng dưới tỉ số, từ tên trạng thái và đồng hồ của ESPN.
+pub fn status(name: &str, clock: &str, pens: Option<[u32; 2]>) -> Status {
     match (name, pens) {
-        ("STATUS_SHOOTOUT" | "STATUS_FINAL_PEN", Some([a, b])) => format!("luân lưu {a} – {b}"),
-        ("STATUS_HALFTIME", _) => "nghỉ giữa hiệp".into(),
-        ("STATUS_FULL_TIME" | "STATUS_FINAL", _) => "hết giờ".into(),
-        ("STATUS_FINAL_AET" | "STATUS_FINAL_PEN", _) => "hết hiệp phụ".into(),
-        ("STATUS_ABANDONED" | "STATUS_SUSPENDED", _) => "dừng trận".into(),
-        _ => clock.replace("'+", "+"), // 90'+5' thành 90+5'
+        ("STATUS_SHOOTOUT" | "STATUS_FINAL_PEN", Some([a, b])) => Status::Penalties(a, b),
+        ("STATUS_HALFTIME", _) => Status::HalfTime,
+        ("STATUS_FULL_TIME" | "STATUS_FINAL", _) => Status::FullTime,
+        ("STATUS_FINAL_AET" | "STATUS_FINAL_PEN", _) => Status::ExtraTime,
+        ("STATUS_ABANDONED" | "STATUS_SUSPENDED", _) => Status::Stopped,
+        _ => Status::Clock(clock.replace("'+", "+")), // 90'+5' thành 90+5'
     }
 }
 
@@ -70,7 +70,7 @@ mod tests {
     fn m(event: &str, at: i64) -> Match {
         Match { at, time_known: true, home: false, opponent_id: event.into(), opponent: "Brighton".into(), league: "FA Cup".into(), event: event.into() }
     }
-    fn live(at: i64, ended: i64, seen: i64) -> Live { Live { m: m("1", at), score: [0, 1], status: "30'".into(), seen, ended } }
+    fn live(at: i64, ended: i64, seen: i64) -> Live { Live { m: m("1", at), score: [0, 1], status: Status::Clock("30'".into()), seen, ended } }
 
     #[test]
     fn a_match_from_kick_off_to_the_next_one() {
@@ -97,12 +97,12 @@ mod tests {
 
     #[test]
     fn words_under_the_score() {
-        assert_eq!(status("STATUS_FIRST_HALF", "45'+2'", None), "45+2'");
-        assert_eq!(status("STATUS_HALFTIME", "45'", None), "nghỉ giữa hiệp");
-        assert_eq!(status("STATUS_FINAL_PEN", "120'", Some([4, 3])), "luân lưu 4 – 3");
-        assert_eq!(status("STATUS_FULL_TIME", "90'", None), "hết giờ");
+        assert_eq!(status("STATUS_FIRST_HALF", "45'+2'", None), Status::Clock("45+2'".into()));
+        assert_eq!(status("STATUS_HALFTIME", "45'", None), Status::HalfTime);
+        assert_eq!(status("STATUS_FINAL_PEN", "120'", Some([4, 3])), Status::Penalties(4, 3));
+        assert_eq!(status("STATUS_FULL_TIME", "90'", None), Status::FullTime);
         let l = live(KICK, 0, KICK + 1800);
-        assert_eq!((l.status(KICK + 2100), l.status(KICK + 2101)), ("30'", "mất kết nối"));
+        assert_eq!((l.status(KICK + 2100), l.status(KICK + 2101)), (&Status::Clock("30'".into()), &Status::Lost));
         assert_eq!(Live::from_text(&l.to_text()), Some(l));
         assert_eq!(Live::from_text("hỏng"), None);
     }

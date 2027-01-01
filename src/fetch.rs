@@ -6,7 +6,7 @@ use std::{ffi::c_void, fs, path::Path, ptr::null};
 use windows_sys::Win32::Networking::WinHttp::*;
 
 pub const TEAM: &str = "360";
-/// Số trận hiện trong bảng khi rê chuột.
+/// Số trận hiện trong bảng.
 pub const SHOWN: usize = 5;
 
 fn wide(s: &str) -> Vec<u16> {
@@ -24,7 +24,7 @@ fn get(url: &str) -> Option<Vec<u8>> {
     let (host, path) = url.strip_prefix("https://")?.split_once('/')?;
     let open = |h: *mut c_void| if h.is_null() { None } else { Some(Handle(h)) };
     unsafe {
-        let session = open(WinHttpOpen(wide("MuMatch/1.1").as_ptr(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, null(), null(), 0))?;
+        let session = open(WinHttpOpen(wide(concat!("MuMatch/", env!("CARGO_PKG_VERSION"))).as_ptr(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, null(), null(), 0))?;
         WinHttpSetTimeouts(session.0, 15000, 15000, 15000, 20000);
         let connection = open(WinHttpConnect(session.0, wide(host).as_ptr(), 443, 0))?;
         let request = open(WinHttpOpenRequest(connection.0, wide("GET").as_ptr(), wide(&format!("/{path}")).as_ptr(), null(), null(), null(), WINHTTP_FLAG_SECURE))?;
@@ -203,6 +203,7 @@ pub fn load(folder: &Path) -> (i64, Vec<Match>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::words::Status;
 
     #[test]
     fn reads_the_feed_and_skips_what_is_broken() {
@@ -226,9 +227,9 @@ mod tests {
         assert_eq!(read(feed("pre", "STATUS_SCHEDULED", "0'", None)), None);
         assert_eq!(read(feed("post", "STATUS_POSTPONED", "0'", None)), None);
         let l = read(feed("in", "STATUS_FIRST_HALF", "30'", None)).unwrap();
-        assert_eq!((l.score, l.status.as_str(), l.seen, l.ended), ([1, 2], "30'", 50, 0)); // đội nhà trước
+        assert_eq!((l.score, l.status, l.seen, l.ended), ([1, 2], Status::Clock("30'".into()), 50, 0)); // đội nhà trước
         let l = read(feed("post", "STATUS_FINAL_PEN", "120'", Some([5, 4]))).unwrap();
-        assert_eq!((l.status.as_str(), l.ended), ("luân lưu 5 – 4", 50));
+        assert_eq!((l.status, l.ended), (Status::Penalties(5, 4), 50));
         assert_eq!(read_score(&serde_json::json!({}), &m, 50), None);
     }
 }
