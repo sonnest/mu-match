@@ -8,6 +8,7 @@ pub struct Match {
     pub opponent_id: String,
     pub opponent: String,
     pub league: String,
+    pub event: String, // số của trận ở ESPN, để hỏi tỉ số
 }
 
 const MATCH_SECONDS: i64 = 130 * 60;
@@ -15,6 +16,10 @@ const MATCH_SECONDS: i64 = 130 * 60;
 impl Match {
     pub fn over(&self, now: i64) -> bool {
         now >= self.at + MATCH_SECONDS
+    }
+
+    pub fn same(&self, other: &Match) -> bool {
+        if self.event.is_empty() || other.event.is_empty() { self.at == other.at } else { self.event == other.event }
     }
 
     /// Đội nhà đứng trước: "MU - Brighton" là sân nhà, "Brighton - MU" là sân khách.
@@ -71,16 +76,37 @@ impl Match {
 
     pub fn to_line(&self) -> String {
         let clean = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-        format!("{}\t{}\t{}\t{}\t{}\t{}", self.at, self.time_known as u8, self.home as u8, clean(&self.opponent_id), clean(&self.opponent), clean(&self.league))
+        format!("{}\t{}\t{}\t{}\t{}\t{}\t{}", self.at, self.time_known as u8, self.home as u8, clean(&self.opponent_id), clean(&self.opponent), clean(&self.league), clean(&self.event))
     }
 
     pub fn from_line(line: &str) -> Option<Match> {
         let p: Vec<&str> = line.split('\t').collect();
-        if p.len() != 6 {
+        if p.len() < 6 {
             return None;
         }
-        Some(Match { at: p[0].parse().ok()?, time_known: p[1] == "1", home: p[2] == "1", opponent_id: p[3].into(), opponent: p[4].into(), league: p[5].into() })
+        Some(Match { at: p[0].parse().ok()?, time_known: p[1] == "1", home: p[2] == "1", opponent_id: p[3].into(), opponent: p[4].into(), league: p[5].into(), event: p.get(6).copied().unwrap_or_default().into() })
     }
+}
+
+/// Màu áo MU ở kiểu hai màu.
+pub const MU_SHIRT: u32 = 0xB3141B;
+
+/// Màu nền cho nửa của đối thủ, chọn từ màu chính và màu phụ: khác đỏ của MU, không lẫn vào phần giữa màu tối, chữ trắng đọc được.
+pub fn shirt(main: u32, other: u32) -> u32 {
+    let parts = |c: u32| [(c >> 16 & 255) as f32, (c >> 8 & 255) as f32, (c & 255) as f32];
+    let light = |c: u32| { let [r, g, b] = parts(c); r * 0.299 + g * 0.587 + b * 0.114 };
+    let like_mu = |c: u32| parts(c).iter().zip(parts(MU_SHIRT)).map(|(a, b)| (a - b).powi(2)).sum::<f32>().sqrt() < 80.0;
+    let chosen = if like_mu(main) { other } else { main };
+    let chosen = if like_mu(chosen) { 0x33363C } else { chosen };
+    // Dịu bớt màu quá gắt như đỏ của MU đã dịu, và xanh dương thuần thì thêm chút lục cho khỏi ngả tím.
+    let [r, g, b] = parts(chosen);
+    let k = (184.0 / r.max(g).max(b).max(1.0)).min(1.0);
+    let (r, g, b) = (r * k, g * k, b * k);
+    let g = if b > r * 2.0 { g.max(b * 0.35) } else { g };
+    let chosen = (r.round() as u32) << 16 | (g.round() as u32) << 8 | b.round() as u32;
+    let (now, [r, g, b]) = (light(chosen), parts(chosen));
+    let pack = |r: f32, g: f32, b: f32| (r.round() as u32) << 16 | (g.round() as u32) << 8 | b.round() as u32;
+    if now > 120.0 { let k = 120.0 / now; pack(r * k, g * k, b * k) } else if now < 48.0 && r.max(g).max(b) < 110.0 { let up = 48.0 - now; pack(r + up, g + up, b + up) } else { chosen }
 }
 
 /// (năm, tháng, ngày, thứ tính từ chủ nhật, giờ, phút) ở GMT+7.
@@ -117,7 +143,7 @@ mod tests {
     use super::*;
 
     fn at(text: &str) -> Match {
-        Match { at: unix(text).unwrap(), time_known: true, home: false, opponent_id: "331".into(), opponent: "Brighton".into(), league: "English Premier League".into() }
+        Match { at: unix(text).unwrap(), time_known: true, home: false, opponent_id: "331".into(), opponent: "Brighton".into(), league: "English Premier League".into(), event: "401878728".into() }
     }
 
     #[test]
@@ -144,6 +170,17 @@ mod tests {
         assert_eq!(left(5), "còn 1 phút");
         assert_eq!(left(0), "đang đá");
         assert!(!m.over(m.at + 129 * 60) && m.over(m.at + 130 * 60));
+    }
+
+    #[test]
+    fn shirts() {
+        assert_eq!(shirt(0x144992, 0xFFFFFF), 0x144992); // Chelsea giữ màu xanh
+        assert_eq!(shirt(0x0606FA, 0x005F60), 0x0440B8); // Brighton dịu lại
+        assert_eq!(shirt(0xE20520, 0x003399), 0x003699); // Arsenal trùng đỏ thì lấy màu phụ
+        assert_eq!(shirt(0xDA020E, 0xDA020E), 0x33363C); // cả hai đều đỏ
+        assert_eq!(shirt(0x000000, 0x0B1B3D), 0x303030); // Newcastle đen được nâng lên
+        let white = shirt(0xFFFFFF, 0x000000);
+        assert!(white >> 16 == 120 && white & 255 == 120); // áo trắng hạ thành xám
     }
 
     #[test]

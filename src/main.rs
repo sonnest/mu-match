@@ -1,12 +1,17 @@
-//! MU Match: viên thuốc nhỏ ở góc phải trên màn hình nền, nằm sau mọi app, báo trận Manchester United sắp tới.
+//! MU Match: viên thuốc nhỏ ở góc phải trên màn hình nền, nằm sau mọi app, báo trận Manchester United sắp tới,
+//! và tỉ số khi trận đang đá.
 //! Lịch và logo lấy từ dữ liệu công khai của ESPN. Không tài khoản, không tốn tiền, không dùng AI.
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 mod draw;
 mod fetch;
+mod live;
+mod pill;
 mod words;
 
 use draw::{Picture, R};
-use std::{fs, mem::zeroed, path::PathBuf, process::{Child, Command}, ptr::{null, null_mut}, time::{SystemTime, UNIX_EPOCH}};
+use live::Live;
+use pill::{Frame, Move, Scene};
+use std::{fs, mem::zeroed, path::PathBuf, process::{Child, Command}, ptr::{null, null_mut}, time::{Instant, SystemTime, UNIX_EPOCH}};
 use windows_sys::{
     Win32::{
         Foundation::*,
@@ -20,8 +25,10 @@ use words::Match;
 
 const TICK: usize = 1;
 const HOVER: usize = 2;
+const MOTION: usize = 3;
 const TRAY: u32 = WM_APP + 1;
 const QUIT: u32 = WM_APP + 2;
+const TRIAL: u32 = WM_APP + 3;
 const MARGIN: f32 = 16.0;
 
 const WHITE: u32 = 0xFFF4F5F7;
@@ -32,6 +39,9 @@ const SHADOW: u32 = 0x59200003;
 
 #[derive(Default)]
 struct Settings { right: Option<i32>, top: Option<i32>, hidden: bool }
+
+/// Một chuyển động đang chạy, từ cảnh cũ sang cảnh mới.
+struct Motion { way: Move, began: Instant, from: Scene, to: Scene }
 
 struct App {
     folder: PathBuf,
@@ -46,7 +56,15 @@ struct App {
     drawn: String,
     version: u32,
     job: Option<Child>,
+    asking: bool, // việc đang chạy là hỏi tỉ số, không phải lấy lịch
     next_fetch: i64,
+    next_score: i64,
+    late: bool, // tới giờ mà ESPN báo bóng chưa lăn
+    live: Option<Live>,
+    shown: Option<Live>, // trận có tỉ số đang hiện trên thanh
+    motion: Option<Motion>,
+    trial: Option<Instant>, // đang chiếu thử một trận
+    dragging: bool,
     hover: bool,
     quitting: bool,
     taskbar_created: u32,
@@ -78,7 +96,8 @@ impl App {
             }
         }
         let (fetched, matches) = fetch::load(&folder);
-        App { folder, settings, fetched, matches, pill: null_mut(), panel: null_mut(), tray: null_mut(), tray_is_logo: false, picture: None, drawn: String::new(), version: 0, job: None, next_fetch: 0, hover: false, quitting: false, taskbar_created: 0 }
+        let live = fetch::load_live(&folder);
+        App { folder, settings, live, asking: false, next_score: 0, late: false, shown: None, motion: None, trial: None, dragging: false, fetched, matches, pill: null_mut(), panel: null_mut(), tray: null_mut(), tray_is_logo: false, picture: None, drawn: String::new(), version: 0, job: None, next_fetch: 0, hover: false, quitting: false, taskbar_created: 0 }
     }
 
     fn save(&self) {
@@ -88,26 +107,49 @@ impl App {
         let _ = fs::write(self.folder.join("cai-dat.txt"), text);
     }
 
-    fn next(&self, now: i64) -> Option<&Match> { self.matches.iter().find(|m| !m.over(now)) }
+    fn next(&self, now: i64) -> Option<&Match> { live::next(&self.matches, self.live.as_ref(), now) }
     fn logo(&self, id: &str) -> Option<Picture> { Picture::open(&self.folder.join("logo").join(format!("{}.png", fetch::safe_name(id)))) }
 
-    /// Tên trận, còn bao lâu, ngày giờ. Giải thì đã có logo ở đầu thanh; giải chưa có logo mới ghi chữ.
-    fn words(&self, now: i64) -> [String; 3] {
-        match self.next(now) {
-            Some(m) => [m.title(), m.left(now), if m.league_logo().is_some() { m.when() } else { format!("{}, {}", m.league_vi(), m.when()) }],
-            None => [if self.fetched == 0 { "Đang lấy lịch MU" } else { "MU chưa có lịch trận tới" }.into(), String::new(), String::new()],
+    fn left(&self, m: &Match, now: i64) -> String {
+        if self.late && now >= m.at { "sắp lăn bóng".into() } else { m.left(now) }
+    }
+
+    /// Trận có tỉ số phải hiện lúc này, kể cả trận chiếu thử: vào trận, MU ghi bàn, hết giờ.
+    fn on_now(&self, now: i64) -> Option<Live> {
+        let Some(began) = self.trial else { return self.live.clone().filter(|l| l.shown(now)) };
+        let (t, m) = (began.elapsed().as_secs_f32(), self.next(now)?.clone());
+        let goal = (t >= 6.0) as u32;
+        let score = if m.home { [goal, 0] } else { [0, goal] };
+        let status = if t < 6.0 { "1'" } else if t < 9.5 { "23'" } else { "hết giờ" };
+        Some(Live { m, score, status: status.into(), seen: now, ended: 0 })
+    }
+
+    fn scene(&self, live: Option<&Live>, now: i64) -> Scene {
+        let Some(m) = live.map(|l| &l.m).or(self.next(now)) else {
+            return Scene { notice: if self.fetched == 0 { "Đang lấy lịch MU" } else { "MU chưa có lịch trận tới" }.into(), ..Scene::default() };
+        };
+        let saved = fetch::shirts(&self.folder);
+        let (main, other) = saved.iter().find(|(id, ..)| *id == m.opponent_id).map_or((0, 0), |(_, a, b)| (*a, *b));
+        let (us, them) = (("MU".to_string(), words::MU_SHIRT), (m.opponent.clone(), words::shirt(main, other)));
+        let [a, b] = if m.home { [us, them] } else { [them, us] };
+        Scene {
+            notice: String::new(),
+            names: [a.0, b.0],
+            ours: if m.home { 0 } else { 1 },
+            crests: self.crests(m),
+            info: [self.left(m, now), format!("{}, {}", m.league_vi(), m.when())],
+            score: live.map(|l| format!("{} – {}", l.score[0], l.score[1])).unwrap_or_default(),
+            status: live.map(|l| l.status(now).to_string()).unwrap_or_default(),
+            shirts: [a.1, b.1],
         }
     }
 
-    /// Logo giải nằm giữa một hình tròn trắng. Giải chưa có logo thì dùng logo MU.
-    fn league_disc(&self, p: &Picture, m: Option<&Match>, x: f32, y: f32, d: f32) {
-        p.disc(x, y, d, 0xFFFFFFFF);
-        let found = m.and_then(|m| m.league_logo()).and_then(|(id, part)| Some((self.logo(&format!("giai-{id}"))?, part)));
-        let inner = |k: f32| R { x: x + d * (1.0 - k) / 2.0, y: y + d * (1.0 - k) / 2.0, w: d * k, h: d * k };
-        match found {
-            Some((logo, part)) => p.contain_part(&logo, part, inner(0.74)),
-            None => if let Some(logo) = self.logo(fetch::TEAM) { p.contain(&logo, inner(0.8)) },
-        }
+    /// Logo giải, bản cho nền tối: hình và tỉ lệ rộng trên cao.
+    fn league_mark(&self, m: &Match) -> Option<(Picture, [f32; 4], f32)> {
+        let (id, part) = m.league_logo()?;
+        let logo = self.logo(&format!("giai-{id}-toi"))?;
+        let ratio = part[2] * logo.w as f32 / (part[3] * logo.h as f32);
+        Some((logo, part, ratio))
     }
 
     /// Logo hai đội, đội nhà trước.
@@ -116,58 +158,33 @@ impl App {
         if m.home { [us, them] } else { [them, us] }
     }
 
-    fn draw_pill(&self, now: i64, s: f32) -> Picture {
-        let words = self.words(now);
-        let m = self.next(now);
-        let crests = m.map(|m| self.crests(m)).unwrap_or([None, None]);
-        let ruler = Picture::new(1, 1);
-        let wide = |i: usize, size: f32, strong: bool| if words[i].is_empty() { 0.0 } else { ruler.measure(&words[i], size * s, strong) };
-        let (tall, disc, crest) = (48.0 * s, 38.0 * s, 26.0 * s);
-        let edge = (tall - disc) / 2.0;
-        let start = edge + disc + 12.0 * s;
-        let title = wide(0, 17.0, true).min(250.0 * s);
-        let slot = |c: &Option<Picture>| if c.is_some() { crest + 6.0 * s } else { 0.0 };
-        let left = slot(&crests[0]) + title + slot(&crests[1]);
-        let right = wide(1, 13.0, true).max(wide(2, 11.0, false));
-        let gap = if right > 0.0 { 24.0 * s } else { 0.0 };
-
-        let p = Picture::new((start + left + gap + right + 20.0 * s).ceil() as i32, tall.ceil() as i32);
-        let w = p.w as f32;
-        red_devil(&p, w, tall, start + left + gap * 0.5, s);
-        self.league_disc(&p, m, edge, edge, disc);
-        let middle = (tall - crest) / 2.0;
-        if let Some(c) = &crests[0] { p.contain(c, R { x: start, y: middle, w: crest, h: crest }); }
-        let x = start + slot(&crests[0]);
-        p.text(&words[0], 17.0 * s, true, WHITE, R { x, y: (tall - 25.0 * s) / 2.0, w: title + 1.0, h: 25.0 * s }, false);
-        if let Some(c) = &crests[1] { p.contain(c, R { x: x + title + 6.0 * s, y: middle, w: crest, h: crest }); }
-        let end = R { x: start + left + gap - 1.0, y: 6.0 * s, w: right + 1.0, h: 19.0 * s };
-        p.text(&words[1], 13.0 * s, true, WHITE, end, true);
-        p.text(&words[2], 11.0 * s, false, SOFT, R { y: 25.0 * s, h: 17.0 * s, ..end }, true);
-        p
-    }
-
     /// Bảng hiện ra khi rê chuột vào: năm trận tới, đủ hai đội, giải, ngày giờ, còn bao lâu.
     fn draw_panel(&self, now: i64, s: f32) -> Option<Picture> {
-        let list: Vec<&Match> = self.matches.iter().filter(|m| !m.over(now)).take(fetch::SHOWN).collect();
+        // Trận đang đá đứng đầu, kể cả khi hiệp phụ kéo dài quá giờ dự kiến; trận đã xong thì thôi.
+        let live = self.live.as_ref().filter(|l| l.shown(now));
+        let rest = self.matches.iter().filter(|m| !m.over(now) && !self.live.as_ref().is_some_and(|l| l.m.same(m)));
+        let list: Vec<&Match> = live.map(|l| &l.m).into_iter().chain(rest).take(fetch::SHOWN).collect();
         if list.is_empty() { return None; }
-        let (width, pad, row, disc, crest) = (400.0 * s, 16.0 * s, 48.0 * s, 32.0 * s, 17.0 * s);
+        let (width, pad, row, crest) = (380.0 * s, 18.0 * s, 48.0 * s, 18.0 * s);
         let p = Picture::new(width as i32, (pad * 0.5 + row * list.len() as f32 + 32.0 * s) as i32);
         red_devil(&p, width, p.h as f32, width * 0.5, s);
         for (i, m) in list.iter().enumerate() {
             let y = pad * 0.5 + row * i as f32;
             if i > 0 { p.fill(R { x: pad, y, w: width - pad * 2.0, h: 1.0 }, 0x26FFFFFF); }
-            self.league_disc(&p, Some(m), pad, y + (row - disc) / 2.0, disc);
-            let (start, title) = (pad + disc + 12.0 * s, m.title());
-            let wide = p.measure(&title, 13.0 * s, true).min(155.0 * s);
+            let title = m.title();
+            let wide = p.measure(&title, 13.0 * s, true).min(165.0 * s);
             let crests = self.crests(m);
-            let mut x = start;
+            let mut x = pad;
             if let Some(c) = &crests[0] { p.contain(c, R { x, y: y + 6.0 * s, w: crest, h: crest }); x += crest + 5.0 * s; }
             p.text(&title, 13.0 * s, true, WHITE, R { x, y: y + 5.0 * s, w: wide + 1.0, h: 20.0 * s }, false);
             if let Some(c) = &crests[1] { p.contain(c, R { x: x + wide + 5.0 * s, y: y + 6.0 * s, w: crest, h: crest }); }
-            p.text(m.league_vi(), 11.0 * s, false, SOFT, R { x: start, y: y + 25.0 * s, w: 180.0 * s, h: 17.0 * s }, false);
+            // Logo giải nằm giữa cột của huy hiệu, nên tên giải thẳng hàng với tên đội.
+            if let Some((logo, part, _)) = self.league_mark(m) { p.contain_part(&logo, part, R { x: pad, y: y + 26.0 * s, w: crest, h: 15.0 * s }); }
+            p.text(m.league_vi(), 11.0 * s, false, SOFT, R { x: pad + crest + 5.0 * s, y: y + 25.0 * s, w: 180.0 * s, h: 17.0 * s }, false);
             let end = R { x: width - pad - 130.0 * s, y: y + 5.0 * s, w: 130.0 * s, h: 20.0 * s };
-            p.text(&m.when(), 13.0 * s, true, WHITE, end, true);
-            p.text(&m.left(now), 11.0 * s, false, SOFT, R { y: y + 25.0 * s, h: 17.0 * s, ..end }, true);
+            let (top, under) = match live { Some(l) if i == 0 => (format!("{} – {}", l.score[0], l.score[1]), l.status(now).to_string()), _ => (m.when(), self.left(m, now)) };
+            p.text(&top, 13.0 * s, true, WHITE, end, true);
+            p.text(&under, 11.0 * s, false, SOFT, R { y: y + 25.0 * s, h: 17.0 * s, ..end }, true);
         }
         let (_, month, day, _, hour, minute) = words::vietnam(self.fetched);
         p.text(&format!("Giờ Việt Nam, lịch lấy từ ESPN lúc {hour:02}:{minute:02} ngày {day}/{month}"), 11.0 * s, false, SOFT, R { x: pad, y: p.h as f32 - 25.0 * s, w: width - pad * 2.0, h: 17.0 * s }, false);
@@ -197,13 +214,43 @@ impl App {
     }
 
     fn refresh(&mut self) {
-        let t = now();
-        let key = format!("{:?}{}{}", self.words(t), self.version, scale());
+        if self.motion.is_some() { return; } // xong chuyển động sẽ tự vẽ lại
+        if self.trial.is_some_and(|began| began.elapsed().as_secs_f32() > 13.0) { self.trial = None; }
+        let (t, s) = (now(), scale());
+        let on = self.on_now(t);
+        let way = match (&self.shown, &on) {
+            (None, Some(_)) => Some(Move::Enter),
+            (Some(_), None) => Some(Move::Leave),
+            (Some(a), Some(b)) if a.m.same(&b.m) => (0..2).find(|&i| b.score[i] > a.score[i]).map(Move::Goal),
+            _ => None,
+        };
+        let to = self.scene(on.as_ref(), t);
+        let before = std::mem::replace(&mut self.shown, on);
+        if let Some(way) = way && self.picture.is_some() && !self.settings.hidden && motion_allowed() {
+            self.motion = Some(Motion { way, began: Instant::now(), from: self.scene(before.as_ref(), t), to });
+            unsafe { SetTimer(self.pill, MOTION, 10, None) };
+            return;
+        }
+        let key = format!("{:?}{:?}{}{}{}{}{}", to.names, to.info, to.score, to.status, to.notice, self.version, s);
         if key == self.drawn { return; }
-        self.picture = Some(self.draw_pill(t, scale()));
+        self.picture = Some(to.draw(if self.shown.is_some() { &Frame::PLAYING } else { &Frame::BEFORE }, None, s));
         self.drawn = key;
         self.present();
         self.set_tray(NIM_MODIFY);
+    }
+
+    /// Một khung hình của chuyển động.
+    fn step(&mut self) {
+        let Some(m) = &self.motion else { return };
+        let t = m.began.elapsed().as_secs_f32();
+        if t >= m.way.length() {
+            unsafe { KillTimer(self.pill, MOTION) };
+            self.motion = None;
+            self.drawn.clear();
+            return self.refresh();
+        }
+        self.picture = Some(m.draw(t, scale()));
+        if !self.dragging { self.present(); }
     }
 
     fn set_tray(&mut self, action: u32) {
@@ -215,8 +262,12 @@ impl App {
                 self.tray = unsafe { LoadIconW(null_mut(), IDI_APPLICATION) };
             }
         }
-        let words = self.words(now());
-        let line = if words[1].is_empty() { words[0].clone() } else { format!("{}\n{}, {}", words[0], words[2], words[1]) };
+        let t = now();
+        let line = match (self.live.as_ref().filter(|l| l.shown(t)), self.next(t)) {
+            (Some(l), _) => { let [a, b] = if l.m.home { ["MU", &l.m.opponent] } else { [&l.m.opponent, "MU"] }; format!("{a} {} – {} {b}\n{}", l.score[0], l.score[1], l.status(t)) }
+            (_, Some(m)) => format!("{}\n{}, {}", m.title(), m.when(), self.left(m, t)),
+            _ => "MU Match".into(),
+        };
         unsafe {
             let mut d: NOTIFYICONDATAW = zeroed();
             d.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
@@ -230,9 +281,15 @@ impl App {
         }
     }
 
+    /// Hỏi mạng trong một tiến trình riêng.
+    fn work(&mut self, what: &str) {
+        self.job = std::env::current_exe().ok().and_then(|exe| Command::new(exe).arg(what).spawn().ok());
+        self.asking = what == "--ti-so";
+    }
+
     fn fetch(&mut self) {
         if self.job.is_some() { return; }
-        self.job = std::env::current_exe().ok().and_then(|exe| Command::new(exe).arg("--lay").spawn().ok());
+        self.work("--lay");
         self.next_fetch = now() + 300;
         unsafe { SetTimer(self.pill, TICK, 1000, None) };
     }
@@ -242,21 +299,29 @@ impl App {
         if let Some(job) = &mut self.job {
             if let Ok(Some(status)) = job.try_wait() {
                 self.job = None;
-                if let Some(code @ (0 | 2)) = status.code() {
+                if self.asking {
+                    self.late = status.code() == Some(3);
+                    self.live = fetch::load_live(&self.folder);
+                } else if let Some(code @ (0 | 2)) = status.code() {
                     (self.fetched, self.matches) = fetch::load(&self.folder);
                     self.version += 1;
                     let soon = self.next(t).is_some_and(|m| m.at - t < 86400);
                     self.next_fetch = t + if soon || code == 2 { 1800 } else { 3 * 3600 };
                 }
             }
+        } else if live::to_watch(&self.matches, self.live.as_ref(), t).is_some() && (t >= self.next_score || self.next_score > t + 60) {
+            self.next_score = t + 30;
+            self.work("--ti-so");
         } else if t >= self.next_fetch || self.next_fetch > t + 4 * 3600 {
             self.fetch();
         }
         self.refresh();
         unsafe {
             if self.settings.hidden { ShowWindow(self.pill, SW_HIDE); self.leave(); } else if IsWindowVisible(self.pill) == 0 { ShowWindow(self.pill, SW_SHOWNOACTIVATE); }
-            // Chữ chỉ đổi theo phút, nên mỗi phút mới thức dậy một lần.
-            let wait = if self.job.is_some() { 1000 } else { (60 - t.rem_euclid(60)) as u32 * 1000 + 50 };
+            // Chữ chỉ đổi theo phút, nên mỗi phút mới thức dậy một lần; đang đá thì thêm lúc hỏi tỉ số.
+            let minute = (60 - t.rem_euclid(60)) as u32 * 1000 + 50;
+            let watching = live::to_watch(&self.matches, self.live.as_ref(), t).is_some();
+            let wait = if self.job.is_some() { 500 } else if self.trial.is_some() { 250 } else if watching { minute.min((self.next_score - t).clamp(1, 30) as u32 * 1000) } else { minute };
             SetTimer(self.pill, TICK, wait, None);
         }
     }
@@ -297,7 +362,9 @@ impl App {
             let (mut before, mut r): (RECT, RECT) = (zeroed(), zeroed());
             GetWindowRect(self.pill, &mut before);
             ReleaseCapture();
+            self.dragging = true;
             SendMessageW(self.pill, WM_NCLBUTTONDOWN, HTCAPTION as usize, 0);
+            self.dragging = false;
             GetWindowRect(self.pill, &mut r);
             if (r.left, r.top) == (before.left, before.top) { return; }
             let area = Self::work_area();
@@ -316,6 +383,8 @@ impl App {
             add(2, "Mở cùng Windows", startup(None));
             add(3, "Đưa về góc phải trên", false);
             AppendMenuW(m, MF_SEPARATOR, 0, null());
+            if self.shown.is_none() && self.next(now()).is_some() { add(4, "Xem thử lúc vào trận", false); }
+            AppendMenuW(m, MF_SEPARATOR, 0, null());
             add(5, "Tắt MU Match", false);
             let mut at = zeroed();
             GetCursorPos(&mut at);
@@ -327,10 +396,19 @@ impl App {
                 1 => self.toggle(),
                 2 => { startup(Some(!startup(None))); }
                 3 => { self.settings.right = None; self.settings.top = None; self.save(); self.present(); }
+                4 => self.try_out(),
                 5 => { self.quitting = true; DestroyWindow(self.pill); }
                 _ => {}
             }
         }
+    }
+
+    /// Chiếu thử 13 giây: vào trận, MU ghi bàn, hết giờ. Không đụng tới trận đang đá thật.
+    fn try_out(&mut self) {
+        if self.shown.is_some() || self.motion.is_some() || self.next(now()).is_none() { return; }
+        self.settings.hidden = false;
+        self.trial = Some(Instant::now());
+        self.tick();
     }
 
     fn toggle(&mut self) {
@@ -352,6 +430,25 @@ fn startup(set: Option<bool>) -> bool {
             }
             Some(false) => RegDeleteKeyValueW(HKEY_CURRENT_USER, key, name) == 0,
         }
+    }
+}
+
+/// Người dùng tắt hiệu ứng trong Windows thì đổi thẳng, không chuyển động.
+fn motion_allowed() -> bool {
+    let mut on = 1i32;
+    unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &mut on as *mut i32 as *mut _, 0) };
+    on != 0
+}
+
+impl Motion {
+    fn draw(&self, t: f32, s: f32) -> Picture {
+        let (frame, new) = self.way.at(t);
+        // Sang trận khác thì bề rộng khác: đi dần tới đó trong lúc hai đội khép lại.
+        let width = (self.way == Move::Leave).then(|| {
+            let k = ((t - 0.55) / 0.75).clamp(0.0, 1.0);
+            self.from.width(&Frame::PLAYING) + (self.to.width(&Frame::BEFORE) - self.from.width(&Frame::PLAYING)) * k * k * (3.0 - 2.0 * k)
+        });
+        if new { &self.to } else { &self.from }.draw(&frame, width, s)
     }
 }
 
@@ -382,6 +479,7 @@ unsafe extern "system" fn on_message(window: HWND, message: u32, a: WPARAM, b: L
         if APP.is_null() || window != app().pill { return DefWindowProcW(window, message, a, b); }
         match message {
             WM_TIMER if a == TICK => app().tick(),
+            WM_TIMER if a == MOTION => app().step(),
             WM_TIMER if a == HOVER => { KillTimer(window, HOVER); app().open_panel(); }
             WM_MOUSEMOVE => app().enter(),
             WM_MOUSELEAVE => app().leave(),
@@ -402,6 +500,7 @@ unsafe extern "system" fn on_message(window: HWND, message: u32, a: WPARAM, b: L
                 Shell_NotifyIconW(NIM_DELETE, &d);
                 PostQuitMessage(0);
             }
+            TRIAL => app().try_out(),
             QUIT => { app().quitting = true; DestroyWindow(window); }
             m if m == app().taskbar_created => app().set_tray(NIM_ADD), // Explorer khởi động lại
             _ => return DefWindowProcW(window, message, a, b),
@@ -416,7 +515,14 @@ fn main() {
     if args.get(1).is_some_and(|a| a == "--lay") {
         std::process::exit(fetch::run(&App::new().folder, now()));
     }
+    if args.get(1).is_some_and(|a| a == "--ti-so") {
+        std::process::exit(fetch::score(&App::new().folder, now()));
+    }
     if args.get(1).is_some_and(|a| a == "--tat") { return close_running(); }
+    if args.get(1).is_some_and(|a| a == "--thu") {
+        tell(TRIAL);
+        return;
+    }
     draw::start();
     if let [_, flag, size, file] = args.as_slice() && flag == "--icon" {
         let size: i32 = size.parse().unwrap_or(256);
@@ -428,8 +534,19 @@ fn main() {
     if let [_, flag, time, folder] = args.as_slice() && flag == "--anh" {
         // Vẽ ra tệp để soi: --anh <giây Unix> <thư mục>
         let (t, to) = (time.parse().unwrap_or(0), PathBuf::from(folder));
-        let pill = app_now.draw_pill(t, 2.0);
-        pill.save(&to.join("vien.png"), pill.h as f32 / 2.0);
+        let round = |p: Picture, name: &str| p.save(&to.join(name), p.h as f32 / 2.0);
+        let on = app_now.on_now(t);
+        round(app_now.scene(on.as_ref(), t).draw(if on.is_some() { &Frame::PLAYING } else { &Frame::BEFORE }, None, 2.0), "vien.png");
+        // Từng khung hình lúc vào trận, MU ghi bàn và hết trận, 30 hình một giây.
+        if let Some(m) = app_now.next(t).cloned() {
+            let live = |a: u32, status: &str| Live { score: if m.home { [a, 0] } else { [0, a] }, m: m.clone(), status: status.into(), seen: t, ended: 0 };
+            let (one, two) = (live(0, "1'"), live(1, "23'"));
+            let moves = [("vao", Move::Enter, None, Some(&one)), ("ban", Move::Goal(1 - m.home as usize), Some(&one), Some(&two)), ("het", Move::Leave, Some(&two), None)];
+            for (name, way, a, b) in moves {
+                let motion = Motion { way, began: Instant::now(), from: app_now.scene(a, t), to: app_now.scene(b, t) };
+                for i in 0..=(way.length() * 30.0) as u32 { round(motion.draw(i as f32 / 30.0, 2.0), &format!("{name}-{i:03}.png")); }
+            }
+        }
         if let Some(p) = app_now.draw_panel(t, 1.5) { p.save(&to.join("bang.png"), 27.0); }
         return;
     }
@@ -460,18 +577,23 @@ fn main() {
     }
 }
 
+/// Gửi cho mọi cửa sổ của bản đang mở; chỉ thanh mới làm theo. false: không có bản nào đang mở.
+fn tell(message: u32) -> bool {
+    let (mut h, mut any) = (null_mut(), false);
+    loop {
+        unsafe {
+            h = FindWindowExW(null_mut(), h, w!("MuMatch"), null());
+            if h.is_null() { return any; }
+            any = true;
+            PostMessageW(h, message, 0, 0);
+        }
+    }
+}
+
 /// Bảo bản đang mở tự tắt và đợi nó tắt xong. Windows Installer gọi trước khi cập nhật hay gỡ.
 fn close_running() {
     for _ in 0..30 {
-        unsafe {
-            let first = FindWindowExW(null_mut(), null_mut(), w!("MuMatch"), null());
-            if first.is_null() { return; }
-            let mut h = first;
-            while !h.is_null() {
-                PostMessageW(h, QUIT, 0, 0);
-                h = FindWindowExW(null_mut(), h, w!("MuMatch"), null());
-            }
-        }
+        if !tell(QUIT) { return; }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
 }

@@ -26,7 +26,6 @@ unsafe extern "system" {
     fn GdipDrawImageRectRect(g: P, i: P, dx: f32, dy: f32, dw: f32, dh: f32, sx: f32, sy: f32, sw: f32, sh: f32, unit: i32, attributes: P, callback: P, data: P) -> i32;
     fn GdipCreateSolidFill(color: u32, out: *mut P) -> i32;
     fn GdipCreateLineBrushFromRect(r: *const R, from: u32, to: u32, mode: i32, wrap: i32, out: *mut P) -> i32;
-    fn GdipFillEllipse(g: P, b: P, x: f32, y: f32, w: f32, h: f32) -> i32;
     fn GdipAddPathPolygon(p: P, points: *const [f32; 2], n: i32) -> i32;
     fn GdipCreateTexture(i: P, wrap: i32, out: *mut P) -> i32;
     fn GdipDeleteBrush(b: P) -> i32;
@@ -111,9 +110,18 @@ impl Picture {
         unsafe { GdipCreateLineBrushFromRect(&r, from, to, 2, 3, &mut b); GdipFillRectangle(self.g, b, r.x, r.y, r.w, r.h); GdipDeleteBrush(b); }
     }
 
-    pub fn disc(&self, x: f32, y: f32, d: f32, color: u32) {
-        let mut b = null_mut();
-        unsafe { GdipCreateSolidFill(color, &mut b); GdipFillEllipse(self.g, b, x, y, d, d); GdipDeleteBrush(b); }
+    /// Hình viên thuốc: hai đầu tròn hết cỡ.
+    pub fn capsule(&self, r: R, color: u32) {
+        let (mut path, mut b) = (null_mut(), null_mut());
+        unsafe {
+            GdipCreatePath(0, &mut path);
+            GdipAddPathArc(path, r.x, r.y, r.h, r.h, 90.0, 180.0);
+            GdipAddPathArc(path, r.x + r.w - r.h, r.y, r.h, r.h, 270.0, 180.0);
+            GdipClosePathFigure(path);
+            GdipCreateSolidFill(color, &mut b);
+            GdipFillPath(self.g, b, path);
+            GdipDeleteBrush(b); GdipDeletePath(path);
+        }
     }
 
     /// Tô các hình nhiều cạnh vẽ trong ô 100 x 100, kéo cho vừa khung; hình nằm trong hình khác thì thành lỗ.

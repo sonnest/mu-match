@@ -1,6 +1,6 @@
 //! Lấy lịch và logo từ ESPN rồi ghi ra tệp. Chạy trong một tiến trình riêng, xong là tắt,
 //! nên bộ nhớ dùng để tải và đọc JSON không nằm lại trong thanh.
-use crate::words::{Match, unix};
+use crate::{live::{self, Live}, words::{Match, unix}};
 use serde_json::Value;
 use std::{ffi::c_void, fs, path::Path, ptr::null};
 use windows_sys::Win32::Networking::WinHttp::*;
@@ -24,7 +24,7 @@ fn get(url: &str) -> Option<Vec<u8>> {
     let (host, path) = url.strip_prefix("https://")?.split_once('/')?;
     let open = |h: *mut c_void| if h.is_null() { None } else { Some(Handle(h)) };
     unsafe {
-        let session = open(WinHttpOpen(wide("MuMatch/1.0").as_ptr(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, null(), null(), 0))?;
+        let session = open(WinHttpOpen(wide("MuMatch/1.1").as_ptr(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, null(), null(), 0))?;
         WinHttpSetTimeouts(session.0, 15000, 15000, 15000, 20000);
         let connection = open(WinHttpConnect(session.0, wide(host).as_ptr(), 443, 0))?;
         let request = open(WinHttpOpenRequest(connection.0, wide("GET").as_ptr(), wide(&format!("/{path}")).as_ptr(), null(), null(), null(), WINHTTP_FLAG_SECURE))?;
@@ -83,6 +83,7 @@ fn one(e: &Value) -> Option<(Match, String)> {
             opponent_id: text(&them["id"]),
             opponent: them["shortDisplayName"].as_str().or(them["displayName"].as_str())?.to_string(),
             league: text(&e["league"]["name"]),
+            event: text(&e["id"]),
         },
         logo.map(|l| text(&l["href"])).unwrap_or_default(),
     ))
@@ -126,13 +127,70 @@ pub fn run(folder: &Path, now: i64) -> i32 {
     want(place(TEAM), &|| logo(&format!("https://a.espncdn.com/i/teamlogos/soccer/500-dark/{TEAM}.png")));
     for m in list.iter().take(SHOWN) {
         if let Some((id, _)) = m.league_logo() {
-            want(place(&format!("giai-{id}")), &|| logo(&format!("https://a.espncdn.com/i/leaguelogos/soccer/500/{id}.png")));
+            want(place(&format!("giai-{id}-toi")), &|| logo(&format!("https://a.espncdn.com/i/leaguelogos/soccer/500-dark/{id}.png")));
         }
         if let Some((_, url)) = found.iter().find(|(f, _)| f == m) {
             want(place(&safe_name(&m.opponent_id)), &|| logo(url));
         }
     }
+    let mut shirts = shirts(folder);
+    let before = shirts.len();
+    for m in list.iter().take(SHOWN) {
+        if shirts.iter().all(|(id, ..)| *id != m.opponent_id) {
+            match shirt_colors(&m.opponent_id) { Some((a, b)) => shirts.push((m.opponent_id.clone(), a, b)), None => complete = false }
+        }
+    }
+    if shirts.len() > before {
+        let lines: Vec<String> = shirts.iter().map(|(id, a, b)| format!("{id}\t{a:06x}\t{b:06x}")).collect();
+        if save(&folder.join("mau-ao.txt"), lines.join("\n").as_bytes()).is_none() { complete = false; }
+    }
     if complete { 0 } else { 2 }
+}
+
+/// Hỏi tỉ số trận đang đá. 0: có tỉ số; 3: bóng chưa lăn; 1: không hỏi được.
+pub fn score(folder: &Path, now: i64) -> i32 {
+    let ((_, matches), old) = (load(folder), load_live(folder));
+    let Some(m) = live::to_watch(&matches, old.as_ref(), now).filter(|m| m.event.bytes().all(|b| b.is_ascii_digit())) else { return 1 };
+    let Some(json) = get(&format!("https://site.api.espn.com/apis/site/v2/sports/soccer/all/scoreboard/{}", m.event)).and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else { return 1 };
+    match read_score(&json, m, now) {
+        Some(Some(l)) => if save(&folder.join("tran.txt"), l.to_text().as_bytes()).is_some() { 0 } else { 1 },
+        Some(None) => 3,
+        None => 1,
+    }
+}
+
+/// None: thiếu dữ liệu. Some(None): bóng chưa lăn, hoặc trận bị hoãn.
+fn read_score(e: &Value, m: &Match, now: i64) -> Option<Option<Live>> {
+    let c = &e["competitions"][0];
+    let (kind, name) = (c["status"]["type"]["state"].as_str()?, c["status"]["type"]["name"].as_str()?);
+    if kind == "pre" || matches!(name, "STATUS_POSTPONED" | "STATUS_CANCELED") { return Some(None); }
+    let side = |which: &str| c["competitors"].as_array()?.iter().find(|s| s["homeAway"] == which);
+    let number = |v: &Value| v.as_u64().map(|n| n as u32).or_else(|| v.as_str()?.parse().ok());
+    let (home, away) = (side("home")?, side("away")?);
+    let pens = number(&home["shootoutScore"]).zip(number(&away["shootoutScore"])).map(|(a, b)| [a, b]);
+    Some(Some(Live {
+        m: m.clone(),
+        score: [number(&home["score"])?, number(&away["score"])?],
+        status: live::status(name, c["status"]["displayClock"].as_str().unwrap_or(""), pens),
+        seen: now,
+        ended: if kind == "post" { now } else { 0 },
+    }))
+}
+
+pub fn load_live(folder: &Path) -> Option<Live> { Live::from_text(&fs::read_to_string(folder.join("tran.txt")).ok()?) }
+
+/// Màu chính và màu phụ của một đội. Đội không ghi màu thì tính là đen.
+fn shirt_colors(id: &str) -> Option<(u32, u32)> {
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) { return Some((0, 0)); }
+    let json: Value = serde_json::from_slice(&get(&format!("https://site.api.espn.com/apis/site/v2/sports/soccer/all/teams/{id}"))?).ok()?;
+    let color = |name: &str| json["team"][name].as_str().and_then(|s| u32::from_str_radix(s, 16).ok()).unwrap_or(0) & 0xFFFFFF;
+    Some((color("color"), color("alternateColor")))
+}
+
+/// Màu áo đã lưu: số của đội, màu chính, màu phụ.
+pub fn shirts(folder: &Path) -> Vec<(String, u32, u32)> {
+    let hex = |s: Option<&str>| u32::from_str_radix(s?, 16).ok();
+    fs::read_to_string(folder.join("mau-ao.txt")).unwrap_or_default().lines().filter_map(|l| { let mut p = l.split('\t'); Some((p.next()?.to_string(), hex(p.next())?, hex(p.next())?)) }).collect()
 }
 
 /// Giờ lấy lịch và các trận đã lưu.
@@ -154,5 +212,23 @@ mod tests {
         assert_eq!(all.len(), 2);
         assert!(all[0].0.at < all[1].0.at);
         assert!(all[0].0.home && all[0].0.opponent == "7" && all[0].1 == "b");
+    }
+
+    #[test]
+    fn reads_the_score() {
+        let m = Match { at: 0, time_known: true, home: false, opponent_id: "7".into(), opponent: "7".into(), league: "FA Cup".into(), event: "1".into() };
+        let feed = |state: &str, name: &str, clock: &str, pens: Option<[u32; 2]>| {
+            let mut sides = [serde_json::json!({"homeAway": "away", "score": "2"}), serde_json::json!({"homeAway": "home", "score": "1"})];
+            if let Some([a, b]) = pens { sides[1]["shootoutScore"] = a.into(); sides[0]["shootoutScore"] = b.into(); }
+            serde_json::json!({"competitions": [{"status": {"displayClock": clock, "type": {"state": state, "name": name}}, "competitors": sides}]})
+        };
+        let read = |v: Value| read_score(&v, &m, 50).unwrap();
+        assert_eq!(read(feed("pre", "STATUS_SCHEDULED", "0'", None)), None);
+        assert_eq!(read(feed("post", "STATUS_POSTPONED", "0'", None)), None);
+        let l = read(feed("in", "STATUS_FIRST_HALF", "30'", None)).unwrap();
+        assert_eq!((l.score, l.status.as_str(), l.seen, l.ended), ([1, 2], "30'", 50, 0)); // đội nhà trước
+        let l = read(feed("post", "STATUS_FINAL_PEN", "120'", Some([5, 4]))).unwrap();
+        assert_eq!((l.status.as_str(), l.ended), ("luân lưu 5 – 4", 50));
+        assert_eq!(read_score(&serde_json::json!({}), &m, 50), None);
     }
 }
