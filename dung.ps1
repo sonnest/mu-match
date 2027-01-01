@@ -3,10 +3,38 @@ $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 cargo test --quiet
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
-cargo build --quiet --release
-if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
 $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $PSScriptRoot 'target' }
+$cargo = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
+$rustup = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $HOME '.rustup' }
+
+# Rust ghi đường dẫn mã nguồn vào exe; đổi thành tên chung để bản phát hành không lộ thư mục của máy dựng.
+$flags = $env:CARGO_ENCODED_RUSTFLAGS
+$env:CARGO_ENCODED_RUSTFLAGS = (@($flags, "--remap-path-prefix=$PSScriptRoot=mu-match", "--remap-path-prefix=$cargo=cargo", "--remap-path-prefix=$rustup=rustup") | Where-Object { $_ }) -join [char]0x1F
+cargo build --quiet --release
+$env:CARGO_ENCODED_RUSTFLAGS = $flags
+if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+# Dừng nếu tệp còn chứa thư mục của máy dựng hoặc tên người dùng Windows.
+function Assert-Clean([string]$File) {
+    $find = @($PSScriptRoot, $target, $cargo, $rustup, $HOME | ForEach-Object {
+        $full = [IO.Path]::GetFullPath($_)
+        $top = ($full -split '[\\/]+' | Where-Object { $_ } | Select-Object -First 2) -join '\' # ổ đĩa và thư mục đầu tiên
+        [regex]::Escape($top).Replace('\\', '[\\/]+') + '(?![a-z0-9])'
+    })
+    # Tên quá ngắn dễ trùng ngẫu nhiên trong phần nén, nên chỉ tìm khi nó nằm trong một đường dẫn.
+    $name = [regex]::Escape($env:USERNAME) + '(?![a-z0-9])'
+    $find += if ($env:USERNAME.Length -ge 4) { '(?<![a-z0-9])' + $name } else { '[\\/]' + $name }
+    # Windows Installer có thể còn giữ tệp MSI vừa đóng, nên mở kiểu dùng chung.
+    $stream = [IO.File]::Open($File, 'Open', 'Read', 'ReadWrite')
+    $bytes = New-Object byte[] $stream.Length
+    [void]$stream.Read($bytes, 0, $bytes.Length)
+    $stream.Close()
+    $texts = [Text.Encoding]::UTF8.GetString($bytes), [Text.Encoding]::Unicode.GetString($bytes), [Text.Encoding]::Unicode.GetString($bytes, 1, $bytes.Length - 1)
+    foreach ($text in $texts) { foreach ($one in $find | Select-Object -Unique) { if ($text -match "(?i)$one") { throw "$(Split-Path $File -Leaf) còn lộ thông tin máy dựng: $($Matches[0])" } } }
+}
+Assert-Clean (Join-Path $target 'release\mu-match.exe')
+
 $work = Join-Path $target 'msi'
 $msi = Join-Path $PSScriptRoot 'dist\MU-Match.msi'
 Remove-Item $work, $msi -Recurse -Force -ErrorAction SilentlyContinue
@@ -80,4 +108,5 @@ foreach ($p in @(@(2, 'MU Match'), @(3, "MU Match $version"), @(4, 'sonnest'), @
 Invoke-Com $info Persist InvokeMethod $null
 Invoke-Com $db Commit InvokeMethod $null
 Remove-Variable record, view, info, db, installer; [GC]::Collect(); [GC]::WaitForPendingFinalizers()
+Assert-Clean $msi
 Get-Item $msi | Select-Object Name, Length

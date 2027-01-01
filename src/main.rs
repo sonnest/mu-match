@@ -259,6 +259,13 @@ impl App {
         self.set_tray(NIM_MODIFY);
     }
 
+    /// Cửa sổ của thanh vừa được tạo lại: nhịp của chuyển động và cú nhấn chuột đã mất theo cửa sổ cũ, và chưa vẽ gì.
+    fn start_over(&mut self) {
+        self.motion = None;
+        self.pressed = None;
+        self.drawn.clear();
+    }
+
     /// Một khung hình của chuyển động.
     fn step(&mut self) {
         let Some(m) = &self.motion else { return };
@@ -648,7 +655,7 @@ fn main() {
         loop {
             // Thuộc về màn hình nền, để bấm Win+D vẫn còn thấy.
             a.pill = window(0, FindWindowW(w!("Progman"), null()));
-            a.drawn.clear();
+            a.start_over();
             a.set_tray(NIM_ADD);
             a.tick();
             let mut m = zeroed();
@@ -678,5 +685,24 @@ fn close_running() {
     for _ in 0..30 {
         if !tell(QUIT) { return; }
         std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Explorer khởi động lại giữa một chuyển động: thanh mới phải được vẽ, không đợi mãi chuyển động đã mất.
+    #[test]
+    fn a_new_window_is_drawn_even_if_the_old_one_died_mid_motion() {
+        draw::start();
+        let mut a = App::new();
+        a.motion = Some(Motion { way: Move::Enter, began: Instant::now(), from: Scene::default(), to: Scene::default() });
+        a.pressed = Some(POINT { x: 1, y: 1 });
+        a.refresh();
+        assert!(a.picture.is_none()); // đang chuyển động thì để từng khung hình tự vẽ
+        a.start_over();
+        a.refresh();
+        assert!(a.picture.as_ref().is_some_and(|p| p.w > 100) && a.pressed.is_none());
     }
 }
