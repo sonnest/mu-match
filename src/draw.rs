@@ -44,6 +44,10 @@ unsafe extern "system" {
     fn GdipSetStringFormatAlign(f: P, a: i32) -> i32;
     fn GdipDeleteStringFormat(f: P) -> i32;
     fn GdipMeasureString(g: P, s: *const u16, n: i32, font: P, area: *const R, f: P, out: *mut R, chars: *mut i32, lines: *mut i32) -> i32;
+    fn GdipSetClipRect(g: P, x: f32, y: f32, w: f32, h: f32, mode: i32) -> i32;
+    fn GdipResetClip(g: P) -> i32;
+    #[cfg(test)]
+    fn GdipBitmapGetPixel(b: P, x: i32, y: i32, color: *mut u32) -> i32;
     fn GdipDrawString(g: P, s: *const u16, n: i32, font: P, area: *const R, f: P, brush: P) -> i32;
 }
 
@@ -183,6 +187,20 @@ impl Picture {
             GdipDrawString(self.g, t.as_ptr(), t.len() as i32, font, &area, format, b);
             GdipDeleteBrush(b);
         });
+    }
+
+    /// Chỉ phần nằm trong khung mới hiện ra.
+    pub fn within(&self, r: R, act: impl FnOnce()) {
+        unsafe { GdipSetClipRect(self.g, r.x, r.y, r.w, r.h, 0) };
+        act();
+        unsafe { GdipResetClip(self.g) };
+    }
+
+    #[cfg(test)]
+    pub fn pixel(&self, x: i32, y: i32) -> u32 {
+        let mut color = 0;
+        unsafe { GdipBitmapGetPixel(self.image, x, y, &mut color) };
+        color
     }
 
     fn rounded(&self, source: &Picture, radius: f32) {

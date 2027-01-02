@@ -48,6 +48,7 @@ struct Settings { right: Option<i32>, top: Option<i32>, hidden: bool, lang: Lang
 struct Motion { way: Move, began: Instant, from: Scene, to: Scene }
 
 struct App {
+    opened: i64, // lúc mở app
     folder: PathBuf,
     settings: Settings,
     fetched: i64,
@@ -104,7 +105,7 @@ impl App {
         }
         let (fetched, matches) = fetch::load(&folder);
         let live = fetch::load_live(&folder);
-        App { folder, settings, live, asking: false, next_score: 0, late: false, shown: None, motion: None, trial: None, pressed: None, dragging: false, open: false, previous: null_mut(), fetched, matches, pill: null_mut(), panel: null_mut(), tray: null_mut(), tray_is_logo: false, picture: None, drawn: String::new(), version: 0, job: None, next_fetch: 0, quitting: false, taskbar_created: 0 }
+        App { opened: now(), folder, settings, live, asking: false, next_score: 0, late: false, shown: None, motion: None, trial: None, pressed: None, dragging: false, open: false, previous: null_mut(), fetched, matches, pill: null_mut(), panel: null_mut(), tray: null_mut(), tray_is_logo: false, picture: None, drawn: String::new(), version: 0, job: None, next_fetch: 0, quitting: false, taskbar_created: 0 }
     }
 
     fn save(&self) {
@@ -121,13 +122,12 @@ impl App {
         if self.late && now >= m.at { self.settings.lang.words().soon.into() } else { m.left(now, self.settings.lang) }
     }
 
-    /// Trận có tỉ số phải hiện lúc này, kể cả trận chiếu thử: vào trận, MU ghi bàn, hết giờ.
+    /// Trận có tỉ số phải hiện lúc này, kể cả trận chiếu thử.
     fn on_now(&self, now: i64) -> Option<Live> {
         let Some(began) = self.trial else { return self.live.clone().filter(|l| l.shown(now)) };
         let (t, m) = (began.elapsed().as_secs_f32(), self.next(now)?.clone());
-        let goal = (t >= 6.0) as u32;
-        let score = if m.home { [goal, 0] } else { [0, goal] };
-        let status = if t < 6.0 { Status::Clock("1'".into()) } else if t < 9.5 { Status::Clock("23'".into()) } else { Status::FullTime };
+        let ([us, them], status) = trial(t);
+        let score = if m.home { [us, them] } else { [them, us] };
         Some(Live { m, score, status, seen: now, ended: 0 })
     }
 
@@ -146,7 +146,7 @@ impl App {
             ours: if m.home { 0 } else { 1 },
             crests: self.crests(m),
             info: [self.left(m, now), format!("{}, {}", m.league(lang), m.when(lang))],
-            score: live.map(|l| format!("{} – {}", l.score[0], l.score[1])).unwrap_or_default(),
+            score: live.map(|l| l.score),
             status: live.map(|l| l.status(now).text(lang)).unwrap_or_default(),
             shirts: [a.1, b.1],
         }
@@ -235,13 +235,13 @@ impl App {
 
     fn refresh(&mut self) {
         if self.motion.is_some() { return; } // xong chuyển động sẽ tự vẽ lại
-        if self.trial.is_some_and(|began| began.elapsed().as_secs_f32() > 13.0) { self.trial = None; }
+        if self.trial.is_some_and(|began| began.elapsed().as_secs_f32() > TRIAL_LONG) { self.trial = None; }
         let (t, s) = (now(), scale());
         let on = self.on_now(t);
         let way = match (&self.shown, &on) {
             (None, Some(_)) => Some(Move::Enter),
             (Some(_), None) => Some(Move::Leave),
-            (Some(a), Some(b)) if a.m.same(&b.m) => (0..2).find(|&i| b.score[i] > a.score[i]).map(Move::Goal),
+            (Some(a), Some(b)) if a.m.same(&b.m) => score_move(a, b, self.opened),
             _ => None,
         };
         let to = self.scene(on.as_ref(), t);
@@ -251,9 +251,9 @@ impl App {
             unsafe { SetTimer(self.pill, MOTION, 10, None) };
             return;
         }
-        let key = format!("{:?}{:?}{}{}{}{}{}", to.names, to.info, to.score, to.status, to.notice, self.version, s);
+        let key = format!("{:?}{:?}{:?}{}{}{}{}", to.names, to.info, to.score, to.status, to.notice, self.version, s);
         if key == self.drawn { return; }
-        self.picture = Some(to.draw(if self.shown.is_some() { &Frame::PLAYING } else { &Frame::BEFORE }, None, s));
+        self.picture = Some(to.draw(if self.shown.is_some() { &Frame::PLAYING } else { &Frame::BEFORE }, None, None, s));
         self.drawn = key;
         self.present();
         self.set_tray(NIM_MODIFY);
@@ -405,7 +405,7 @@ impl App {
         self.tick();
     }
 
-    /// Chiếu thử 13 giây: vào trận, MU ghi bàn, hết giờ. Không đụng tới trận đang đá thật.
+    /// Chiếu thử một trận ngắn. Không đụng tới trận đang đá thật.
     fn try_out(&mut self) {
         if self.shown.is_some() || self.motion.is_some() || self.next(now()).is_none() { return; }
         self.settings.hidden = false;
@@ -510,6 +510,24 @@ fn motion_allowed() -> bool {
     on != 0
 }
 
+const TRIAL_LONG: f32 = 14.0;
+/// Trận chiếu thử ở giây `t`: vào trận, MU ghi bàn, đối thủ gỡ, hết giờ. Bàn thắng: MU trước, đối thủ sau.
+fn trial(t: f32) -> ([u32; 2], Status) {
+    match t {
+        ..5.0 => ([0, 0], Status::Clock("1'".into())),
+        ..8.0 => ([1, 0], Status::Clock("23'".into())),
+        ..11.0 => ([1, 1], Status::Clock("67'".into())),
+        _ => ([1, 1], Status::FullTime),
+    }
+}
+
+/// Tỉ số của cùng một trận đổi từ `a` sang `b` thì chuyển động thế nào. Tỉ số cũ còn lại trên máy từ trước khi
+/// mở app thì không phải vừa đổi trước mắt người xem, nên hiện thẳng tỉ số mới.
+fn score_move(a: &Live, b: &Live, opened: i64) -> Option<Move> {
+    if a.score == b.score || a.seen < opened { return None; }
+    Some((0..2).find(|&i| b.score[i] > a.score[i]).map_or(Move::Fix, Move::Goal))
+}
+
 impl Motion {
     fn draw(&self, t: f32, s: f32) -> Picture {
         let (frame, new) = self.way.at(t);
@@ -518,7 +536,7 @@ impl Motion {
             let k = ((t - 0.55) / 0.75).clamp(0.0, 1.0);
             self.from.width(&Frame::PLAYING) + (self.to.width(&Frame::BEFORE) - self.from.width(&Frame::PLAYING)) * k * k * (3.0 - 2.0 * k)
         });
-        if new { &self.to } else { &self.from }.draw(&frame, width, s)
+        if new { &self.to } else { &self.from }.draw(&frame, Some(&self.from), width, s)
     }
 }
 
@@ -626,12 +644,13 @@ fn main() {
         let (t, to) = (time.parse().unwrap_or(0), PathBuf::from(folder));
         let round = |p: Picture, name: &str| p.save(&to.join(name), p.h as f32 / 2.0);
         let on = app_now.on_now(t);
-        round(app_now.scene(on.as_ref(), t).draw(if on.is_some() { &Frame::PLAYING } else { &Frame::BEFORE }, None, 2.0), "vien.png");
-        // Từng khung hình lúc vào trận, MU ghi bàn và hết trận, 30 hình một giây.
+        round(app_now.scene(on.as_ref(), t).draw(if on.is_some() { &Frame::PLAYING } else { &Frame::BEFORE }, None, None, 2.0), "vien.png");
+        // Từng khung hình lúc vào trận, MU ghi bàn, đối thủ gỡ, VAR hủy bàn gỡ và hết trận, 30 hình một giây.
         if let Some(m) = app_now.next(t).cloned() {
-            let live = |a: u32, status| Live { score: if m.home { [a, 0] } else { [0, a] }, m: m.clone(), status, seen: t, ended: 0 };
-            let (one, two) = (live(0, Status::Clock("1'".into())), live(1, Status::Clock("23'".into())));
-            let moves = [("vao", Move::Enter, None, Some(&one)), ("ban", Move::Goal(1 - m.home as usize), Some(&one), Some(&two)), ("het", Move::Leave, Some(&two), None)];
+            let live = |us, them, status| Live { score: if m.home { [us, them] } else { [them, us] }, m: m.clone(), status, seen: t, ended: 0 };
+            let (one, two, three) = (live(0, 0, Status::Clock("1'".into())), live(1, 0, Status::Clock("23'".into())), live(1, 1, Status::Clock("67'".into())));
+            let ours = 1 - m.home as usize;
+            let moves = [("vao", Move::Enter, None, Some(&one)), ("ban", Move::Goal(ours), Some(&one), Some(&two)), ("go", Move::Goal(1 - ours), Some(&two), Some(&three)), ("huy", Move::Fix, Some(&three), Some(&two)), ("het", Move::Leave, Some(&two), None)];
             for (name, way, a, b) in moves {
                 let motion = Motion { way, began: Instant::now(), from: app_now.scene(a, t), to: app_now.scene(b, t) };
                 for i in 0..=(way.length() * 30.0) as u32 { round(motion.draw(i as f32 / 30.0, 2.0), &format!("{name}-{i:03}.png")); }
@@ -704,5 +723,76 @@ mod tests {
         a.start_over();
         a.refresh();
         assert!(a.picture.as_ref().is_some_and(|p| p.w > 100) && a.pressed.is_none());
+    }
+
+    fn live(score: [u32; 2], seen: i64) -> Live {
+        let m = Match { at: 1000, time_known: true, home: true, opponent_id: "331".into(), opponent: "Brighton".into(), league: "FA Cup".into(), event: "1".into() };
+        Live { m, score, status: Status::Clock("30'".into()), seen, ended: 0 }
+    }
+
+    #[test]
+    fn what_a_new_score_does() {
+        let way = |a, b| score_move(&live(a, 2000), &live(b, 2030), 1990);
+        assert_eq!(way([0, 0], [0, 0]), None);
+        assert_eq!((way([0, 0], [1, 0]), way([1, 0], [1, 1])), (Some(Move::Goal(0)), Some(Move::Goal(1))));
+        assert_eq!((way([1, 1], [1, 0]), way([2, 1], [1, 0])), (Some(Move::Fix), Some(Move::Fix))); // VAR hủy bàn
+        assert_eq!(way([0, 1], [1, 0]), Some(Move::Goal(0)));
+        // Mở app giữa trận: tỉ số lưu từ lần trước đổi sang tỉ số thật thì hiện thẳng.
+        assert_eq!(score_move(&live([0, 0], 1989), &live([2, 1], 2030), 1990), None);
+    }
+
+    /// Hai bàn sát nhau: khung cuối của cú trượt trước cũng là khung đầu của cú trượt sau.
+    #[test]
+    fn two_goals_in_a_row_join_up() {
+        draw::start();
+        let a = App::new();
+        let motion = |from, to| Motion { way: Move::Goal(0), began: Instant::now(), from: a.scene(Some(&live(from, 2000)), 2000), to: a.scene(Some(&live(to, 2000)), 2000) };
+        let (one, two) = (motion([0, 0], [1, 0]), motion([1, 0], [2, 0]));
+        let (end, start) = (one.draw(one.way.length(), 1.0), two.draw(0.0, 1.0));
+        assert_eq!((end.w, end.h), (start.w, start.h));
+        assert!((0..end.h).all(|y| (0..end.w).all(|x| end.pixel(x, y) == start.pixel(x, y))));
+    }
+
+    /// Như trên nhưng qua đúng đường app đi: bàn thứ hai về lúc bàn đầu còn đang trượt. Và tỉ số cũ trên máy thì hiện thẳng.
+    #[test]
+    fn the_app_rolls_fresh_goals_and_shows_an_old_score_directly() {
+        draw::start();
+        let t = now();
+        let goal = |score, seen| { let mut l = live(score, seen); l.m.at = t; Some(l) };
+        let mut a = App::new();
+        a.settings.hidden = false;
+        a.opened = t - 60;
+        a.live = goal([0, 0], t - 3600);
+        a.refresh();
+        assert!(a.motion.is_none() && a.picture.is_some()); // vừa mở app
+        a.live = goal([1, 0], t);
+        a.refresh();
+        assert!(a.motion.is_none());
+        if !motion_allowed() { return; } // máy tắt hiệu ứng thì không có gì để trượt
+        a.live = goal([2, 0], t);
+        a.refresh();
+        a.live = goal([2, 1], t);
+        a.refresh();
+        let scores = |a: &App| a.motion.as_ref().map(|m| (m.way, m.from.score.unwrap(), m.to.score.unwrap()));
+        assert_eq!(scores(&a), Some((Move::Goal(0), [1, 0], [2, 0])));
+        let end = |a: &mut App| { a.motion.as_mut().unwrap().began -= std::time::Duration::from_secs(2); a.step(); };
+        end(&mut a);
+        assert_eq!(scores(&a), Some((Move::Goal(1), [2, 0], [2, 1])));
+        end(&mut a);
+        assert!(a.motion.is_none() && !a.drawn.is_empty());
+    }
+
+    #[test]
+    fn the_trial_shows_a_goal_for_each_side() {
+        let (mut goals, mut before, mut last) = (vec![], [0, 0], 0.0);
+        for i in 0..(TRIAL_LONG * 10.0) as i32 {
+            let (t, score) = (i as f32 / 10.0, trial(i as f32 / 10.0).0);
+            if score == before { continue; }
+            let way = score_move(&live(before, 2000), &live(score, 2000), 2000).unwrap();
+            assert!(t - last > Move::Enter.length(), "chuyển động trước phải xong đã");
+            goals.push(way);
+            (before, last) = (score, t);
+        }
+        assert_eq!((goals, trial(TRIAL_LONG).1), (vec![Move::Goal(0), Move::Goal(1)], Status::FullTime));
     }
 }
